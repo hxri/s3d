@@ -12,6 +12,8 @@ Two modes:
     runs hard nodes through full model. Actual compute savings.
 """
 
+from __future__ import annotations
+
 import time
 from types import SimpleNamespace
 from typing import Optional
@@ -36,7 +38,7 @@ from model import DFlashDraftModel, sample, extract_context_feature
 
 
 # ---------------------------------------------------------------------------
-# Exit classifier
+# Exit classifiers
 # ---------------------------------------------------------------------------
 
 class ExitClassifier(nn.Module):
@@ -56,6 +58,7 @@ class ExitClassifier(nn.Module):
         log_draft_probs: torch.Tensor,
         logit_margins: torch.Tensor,
     ) -> torch.Tensor:
+        """Returns raw logits (pre-sigmoid). Positive = likely converged."""
         features = torch.cat([
             hidden_states,
             log_draft_probs.unsqueeze(-1),
@@ -67,13 +70,13 @@ class ExitClassifier(nn.Module):
 class MarginClassifier:
     """Threshold-only classifier that requires no training.
 
-    Exits early when the logit margin at layer ell exceeds a threshold.
-    Useful as a baseline and when no trained classifier is available.
+    Uses the logit margin at layer ell directly as the exit score.
+    A node exits early when its margin is large (top token is dominant)
+    and the draft probability is reasonable (not a wild guess).
     """
 
-    def __init__(self, margin_threshold: float = 5.0, log_q_threshold: float = -0.5):
-        self.margin_threshold = margin_threshold
-        self.log_q_threshold = log_q_threshold
+    def __init__(self, log_q_floor: float = -10.0):
+        self.log_q_floor = log_q_floor
 
     def __call__(
         self,
@@ -81,10 +84,30 @@ class MarginClassifier:
         log_draft_probs: torch.Tensor,
         logit_margins: torch.Tensor,
     ) -> torch.Tensor:
-        return (
-            (logit_margins > self.margin_threshold)
-            & (log_draft_probs > self.log_q_threshold)
-        ).float() * 100.0  # large positive = confident exit
+        """Returns the logit margin as score, masked by log_q floor."""
+        scores = logit_margins.clone()
+        scores[log_draft_probs < self.log_q_floor] = -100.0
+        return scores
+
+
+def apply_exit_classifier(
+    classifier,
+    hidden_states: torch.Tensor,
+    log_draft_probs: torch.Tensor,
+    logit_margins: torch.Tensor,
+    threshold: float,
+) -> torch.Tensor:
+    """Unified exit decision. Returns boolean mask (True = early exit)."""
+    scores = classifier(hidden_states, log_draft_probs, logit_margins)
+    if isinstance(classifier, ExitClassifier):
+        return torch.sigmoid(scores) >= threshold
+    else:
+        # MarginClassifier returns margins directly.
+        # Threshold is interpreted as a margin cutoff.
+        # Convert the 0-1 threshold to a margin: higher threshold = larger margin needed.
+        # With default threshold=0.8, require margin > 3.0 (roughly top token 20x more likely)
+        margin_cutoff = threshold * 5.0  # 0.5→2.5, 0.8→4.0, 0.9→4.5, 0.95→4.75
+        return scores >= margin_cutoff
 
 
 # ---------------------------------------------------------------------------
@@ -129,6 +152,37 @@ def compute_node_log_probs(
     return node_log_q
 
 
+def _classify_at_layer(
+    target: AutoModelForCausalLM,
+    hidden_states: torch.Tensor,
+    node_log_probs: torch.Tensor,
+    classifier,
+    threshold: float,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Classify tree nodes at an intermediate layer.
+
+    Returns (exit_mask, logits_at_layer).
+    exit_mask[0] is always False (root never exits early).
+    """
+    normed = target.model.norm(hidden_states)
+    logits_ell = target.lm_head(normed)  # (1, num_nodes, vocab)
+
+    full_log_q = torch.cat([
+        torch.zeros(1, device=node_log_probs.device),
+        node_log_probs,
+    ])
+
+    top2 = torch.topk(logits_ell[0], k=2, dim=-1)
+    margins = top2.values[:, 0] - top2.values[:, 1]
+
+    exit_mask = apply_exit_classifier(
+        classifier, hidden_states[0], full_log_q, margins, threshold
+    )
+    exit_mask[0] = False  # root always fully verified
+
+    return exit_mask, logits_ell
+
+
 # ---------------------------------------------------------------------------
 # Oracle verification (full model + classify post-hoc)
 # ---------------------------------------------------------------------------
@@ -162,24 +216,12 @@ def oracle_verify(
     num_nodes = verify_input_ids.shape[1]
     full_logits = output.logits  # (1, num_nodes, vocab)
 
-    # Get hidden state at exit layer (+1 offset for embedding layer)
+    # hidden state at exit layer (+1 offset for embedding layer)
     h_ell = output.hidden_states[exit_layer + 1]  # (1, num_nodes, hidden_dim)
-    logits_ell = target.lm_head(target.model.norm(h_ell))  # (1, num_nodes, vocab)
 
-    # Classification features
-    full_log_q = torch.cat([
-        torch.zeros(1, device=node_log_probs.device),
-        node_log_probs,
-    ])
-    top2 = torch.topk(logits_ell[0], k=2, dim=-1)
-    margins = top2.values[:, 0] - top2.values[:, 1]
-
-    scores = classifier(h_ell[0], full_log_q, margins)
-    if isinstance(scores, torch.Tensor) and scores.dtype == torch.float32:
-        exit_mask = torch.sigmoid(scores) >= threshold
-    else:
-        exit_mask = scores >= threshold
-    exit_mask[0] = False  # root always fully verified
+    exit_mask, logits_ell = _classify_at_layer(
+        target, h_ell, node_log_probs, classifier, threshold
+    )
 
     # Fuse logits
     fused_logits = full_logits.clone()
@@ -188,7 +230,6 @@ def oracle_verify(
 
     easy_count = int(exit_mask.sum().item())
 
-    # Track whether early-exit changed any argmax decisions
     full_argmax = full_logits[0].argmax(dim=-1)
     fused_argmax = fused_logits[0].argmax(dim=-1)
     argmax_mismatches = int((full_argmax != fused_argmax).sum().item())
@@ -225,60 +266,46 @@ def twophase_verify(
     """Two-phase adaptive depth verification with actual compute savings.
 
     Phase 1: all nodes through layers 0..exit_layer → classify.
-    Phase 2: hard nodes (+ ancestors) through full model from scratch,
-             using a checkpoint of the KV cache from before Phase 1.
+    Phase 2: hard nodes (+ ancestors) through full model from scratch.
     Easy nodes use Phase 1 logits; hard nodes use Phase 2 logits.
     """
     num_layers = target.config.num_hidden_layers
     num_nodes = verify_input_ids.shape[1]
-
-    # Checkpoint KV cache length so we can restore for Phase 2
     cache_len_before = past_key_values.get_seq_length()
 
     # --- Phase 1: shallow pass ---
-    # We need to manually iterate through layers 0..exit_layer
     embeddings = target.model.embed_tokens(verify_input_ids)
     hidden = embeddings
 
-    # We cannot push partial KV entries into the main cache (it expects all
-    # layers). Use a temporary cache for Phase 1.
     phase1_cache = DynamicCache()
+
+    # Compute rotary embeddings (required by Qwen3 decoder layers)
+    position_embeddings = target.model.rotary_emb(hidden, verify_position_ids)
 
     for idx in range(exit_layer):
         layer = target.model.layers[idx]
-        # HF Qwen3 decoder layer signature
         layer_out = layer(
             hidden,
             attention_mask=verify_attention_mask,
             position_ids=verify_position_ids,
             past_key_value=phase1_cache,
             use_cache=True,
+            position_embeddings=position_embeddings,
         )
         hidden = layer_out[0] if isinstance(layer_out, tuple) else layer_out
 
     # Classify
-    normed = target.model.norm(hidden)
-    logits_ell = target.lm_head(normed)  # (1, num_nodes, vocab)
-
-    full_log_q = torch.cat([
-        torch.zeros(1, device=node_log_probs.device),
-        node_log_probs,
-    ])
-    top2 = torch.topk(logits_ell[0], k=2, dim=-1)
-    margins = top2.values[:, 0] - top2.values[:, 1]
-
-    scores = classifier(hidden[0], full_log_q, margins)
-    if isinstance(scores, torch.Tensor) and scores.dtype == torch.float32:
-        exit_mask = torch.sigmoid(scores) >= threshold
-    else:
-        exit_mask = scores >= threshold
-    exit_mask[0] = False
+    exit_mask, logits_ell = _classify_at_layer(
+        target, hidden, node_log_probs, classifier, threshold
+    )
 
     easy_count = int(exit_mask.sum().item())
     hard_count = num_nodes - easy_count
 
-    if easy_count == 0:
-        # No early exits — run full model on all nodes (standard path)
+    # Fallback: no early exits or all early exits → use standard path
+    # Phase 1 wrote to phase1_cache which is separate, so past_key_values
+    # is still clean for a full model call.
+    if easy_count == 0 or hard_count == 0:
         del phase1_cache
         output = target(
             verify_input_ids,
@@ -288,76 +315,52 @@ def twophase_verify(
             use_cache=True,
             output_hidden_states=True,
         )
+        fused = logits_ell if hard_count == 0 else output.logits
         return SimpleNamespace(
-            logits=output.logits,
-            hidden_states=output.hidden_states,
-            easy_count=0,
-            hard_count=num_nodes,
-            argmax_mismatches=0,
-            argmax_mismatches_easy=0,
-        )
-
-    if hard_count == 0:
-        # All nodes early-exit — use Phase 1 logits, no Phase 2 needed.
-        # Still need to run full model for KV cache + hidden states for commit
-        # (DDTree needs hidden_states for the draft model's next round).
-        # Fall back to full model but return early-exit logits.
-        del phase1_cache
-        output = target(
-            verify_input_ids,
-            position_ids=verify_position_ids,
-            attention_mask=verify_attention_mask,
-            past_key_values=past_key_values,
-            use_cache=True,
-            output_hidden_states=True,
-        )
-        fused_logits = logits_ell.unsqueeze(0) if logits_ell.dim() == 2 else logits_ell
-        return SimpleNamespace(
-            logits=fused_logits,
+            logits=fused,
             hidden_states=output.hidden_states,
             easy_count=easy_count,
-            hard_count=0,
+            hard_count=hard_count,
             argmax_mismatches=0,
             argmax_mismatches_easy=0,
         )
 
     # --- Phase 2: full pass on hard subtree ---
-    # Identify hard nodes and expand to include ancestors
     hard_indices = set((~exit_mask).nonzero(as_tuple=True)[0].tolist())
     hard_expanded = get_ancestors(parents, hard_indices)
     hard_sorted = sorted(hard_expanded)
-    hard_tensor = torch.tensor(hard_sorted, dtype=torch.long, device=verify_input_ids.device)
+    hard_tensor = torch.tensor(
+        hard_sorted, dtype=torch.long, device=verify_input_ids.device
+    )
 
-    # Build reduced inputs for hard subtree
     hard_input_ids = verify_input_ids.index_select(1, hard_tensor)
     hard_position_ids = verify_position_ids.index_select(1, hard_tensor)
 
-    # Build reduced attention mask: only hard nodes attending to each other
-    # and to the context (past KV cache)
+    # Build reduced attention mask for hard subtree
     n_hard = len(hard_sorted)
     context_len = cache_len_before
-    hard_attn_mask = torch.zeros(
+
+    hard_attn_mask = torch.full(
         (1, 1, n_hard, context_len + n_hard),
+        torch.finfo(target.dtype).min,
         dtype=target.dtype,
         device=verify_input_ids.device,
     )
-    # Context portion: all hard nodes can attend to full context
-    # (same as original mask's context portion)
-    hard_attn_mask[:, :, :, :context_len] = 0  # 0 = attend
+    # Context: all hard nodes attend to full past context
+    hard_attn_mask[:, :, :, :context_len] = 0
 
-    # Tree portion: remap visibility
+    # Tree: remap ancestor relationships
     old_to_new = {old: new for new, old in enumerate(hard_sorted)}
     for new_i, old_i in enumerate(hard_sorted):
-        for new_j, old_j in enumerate(hard_sorted):
-            # Check if old_j is an ancestor of old_i (or self) via parents
-            if _is_ancestor_or_self(parents, old_i, old_j):
-                hard_attn_mask[0, 0, new_i, context_len + new_j] = 0
-            else:
-                hard_attn_mask[0, 0, new_i, context_len + new_j] = torch.finfo(target.dtype).min
+        # Walk up parents from old_i, mark ancestors that are in hard set
+        cur = old_i
+        while cur >= 0:
+            if cur in old_to_new:
+                hard_attn_mask[0, 0, new_i, context_len + old_to_new[cur]] = 0
+            cur = parents[cur] if cur < len(parents) else -1
 
     del phase1_cache
 
-    # Run full model on hard subtree
     hard_output = target(
         hard_input_ids,
         position_ids=hard_position_ids,
@@ -368,7 +371,7 @@ def twophase_verify(
     )
 
     # --- Fuse logits ---
-    fused_logits = logits_ell.clone()  # (1, num_nodes, vocab)
+    fused_logits = logits_ell.clone()
     for new_idx, old_idx in enumerate(hard_sorted):
         fused_logits[0, old_idx] = hard_output.logits[0, new_idx]
 
@@ -383,7 +386,6 @@ def twophase_verify(
 
 
 def _is_ancestor_or_self(parents: list[int], node: int, candidate: int) -> bool:
-    """Check if candidate is an ancestor of node (or node itself)."""
     current = node
     while current >= 0:
         if current == candidate:
@@ -396,7 +398,7 @@ def _is_ancestor_or_self(parents: list[int], node: int, candidate: int) -> bool:
 
 
 # ---------------------------------------------------------------------------
-# Generation loop (wraps DDTree with ADTV verification)
+# Generation loop
 # ---------------------------------------------------------------------------
 
 ADTV_STAGE_ORDER = (
@@ -575,7 +577,7 @@ def adtv_generate(
         # --- Verify ---
         verify_start = cuda_time()
         if mode == "baseline" or verify_fn is None:
-            verify_result = target(
+            output = target(
                 verify_input_ids,
                 position_ids=verify_position_ids,
                 attention_mask=verify_attention_mask,
@@ -584,8 +586,8 @@ def adtv_generate(
                 output_hidden_states=True,
             )
             verify_result = SimpleNamespace(
-                logits=verify_result.logits,
-                hidden_states=verify_result.hidden_states,
+                logits=output.logits,
+                hidden_states=output.hidden_states,
                 easy_count=0,
                 hard_count=verify_input_ids.shape[1],
                 argmax_mismatches=0,
