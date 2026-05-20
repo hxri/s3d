@@ -26,6 +26,7 @@ from model import DFlashDraftModel, sample, extract_context_feature, load_and_pr
 from adtv import ExitClassifier, compute_node_log_probs
 
 
+@torch.inference_mode()
 def collect_layer_data(
     target: AutoModelForCausalLM,
     model: DFlashDraftModel,
