@@ -1,0 +1,9 @@
+torch
+transformers
+datasets
+flash-attn
+numpy
+loguru
+tqdm
+ninja
+typing_extensions
